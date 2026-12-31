@@ -23,7 +23,7 @@ def init_db():
 
     admin = cursor.execute("SELECT * FROM users WHERE username=?", ("Muhammad Ali",)).fetchone()
     if not admin:
-        pw_hash = bcrypt.hashpw("".encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+        pw_hash = bcrypt.hashpw("001122".encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
         cursor.execute("INSERT INTO users (username, password_hash) VALUES (?, ?)", ("Muhammad Ali", pw_hash))
 
     conn.commit()
