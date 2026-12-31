@@ -5,10 +5,9 @@ import hashlib
 import base64
 from datetime import datetime, timedelta, date
 from functools import wraps
-
 from flask import (
     Flask, render_template, request, redirect, url_for,
-    session, jsonify, send_file, g
+    session, jsonify, send_file, g, Response
 )
 import bcrypt
 from openpyxl import Workbook
@@ -17,7 +16,6 @@ from reportlab.lib.pagesizes import A4
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
 from reportlab.lib.styles import getSampleStyleSheet
 from PIL import Image
-
 from config import Config
 from init_database import init_db
 from face_engine.enrollment import enroll_face
@@ -25,11 +23,20 @@ from face_engine.recognition import recognize_face
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# Ensure required static directories exist on boot
+for folder in ["uploads/students", "uploads/teachers", "images"]:
+    os.makedirs(os.path.join(BASE_DIR, "static", folder), exist_ok=True)
+
+# Run database setup safely on WSGI app boot
+try:
+    init_db()
+except Exception as e:
+    print(f"[INIT DB NOTICE] {e}")
+
 app = Flask(__name__)
 app.secret_key = Config.SECRET_KEY
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=Config.SESSION_TIMEOUT_HOURS)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
-
 CLEAR_DATA_PASSWORD = "delete123"
 
 def get_pkt_now():
@@ -38,22 +45,28 @@ def get_pkt_now():
 def get_db():
     if "db" not in g:
         db_path = Config.DATABASE
-        if not os.path.isabs(db_path): db_path = os.path.join(BASE_DIR, db_path)
+        if not os.path.isabs(db_path):
+            db_path = os.path.join(BASE_DIR, db_path)
         g.db = sqlite3.connect(db_path)
         g.db.row_factory = sqlite3.Row
         g.db.execute("PRAGMA journal_mode=WAL")
         g.db.execute("PRAGMA foreign_keys=ON")
         g.db.execute("CREATE TABLE IF NOT EXISTS teacher_absences (id INTEGER PRIMARY KEY AUTOINCREMENT, teacher_id INTEGER, teacher_name TEXT, date TEXT, day_name TEXT, reason TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP)")
-        try: g.db.execute("ALTER TABLE students ADD COLUMN photo_b64 TEXT")
-        except: pass
-        try: g.db.execute("ALTER TABLE teachers ADD COLUMN photo_b64 TEXT")
-        except: pass
+        try:
+            g.db.execute("ALTER TABLE students ADD COLUMN photo_b64 TEXT")
+        except:
+            pass
+        try:
+            g.db.execute("ALTER TABLE teachers ADD COLUMN photo_b64 TEXT")
+        except:
+            pass
     return g.db
 
 @app.teardown_appcontext
 def close_db(exc):
     db = g.pop("db", None)
-    if db is not None: db.close()
+    if db is not None:
+        db.close()
 
 def get_setting(key, default=""):
     db = get_db()
@@ -62,24 +75,31 @@ def get_setting(key, default=""):
 
 def log_audit(action, target_type, target_id, details, admin_user, ip):
     db = get_db()
-    db.execute("INSERT INTO audit_log (action,target_type,target_id,details,admin_user,ip_address) VALUES (?,?,?,?,?,?)", (action, target_type, target_id, details, admin_user, ip))
+    db.execute(
+        "INSERT INTO audit_log (action,target_type,target_id,details,admin_user,ip_address) VALUES (?,?,?,?,?,?)",
+        (action, target_type, target_id, details, admin_user, ip)
+    )
     db.commit()
 
 def save_face_photo(b64_str, folder, record_id):
     try:
-        if not b64_str: return
-        if "," in b64_str: b64_str = b64_str.split(",")[1]
+        if not b64_str:
+            return
+        if "," in b64_str:
+            b64_str = b64_str.split(",")[1]
         img_data = base64.b64decode(b64_str)
         img = Image.open(io.BytesIO(img_data)).convert("RGB")
         out_dir = os.path.join(BASE_DIR, "static", "uploads", folder)
         os.makedirs(out_dir, exist_ok=True)
         img.save(os.path.join(out_dir, f"{record_id}.jpg"), "JPEG", quality=90)
-    except Exception as e: print(e)
+    except Exception as e:
+        print(f"Error saving face photo: {e}")
 
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        if "user" not in session: return redirect(url_for("login"))
+        if "user" not in session:
+            return redirect(url_for("login"))
         if "login_time" in session:
             elapsed = datetime.now() - datetime.fromisoformat(session["login_time"])
             if elapsed > timedelta(hours=Config.SESSION_TIMEOUT_HOURS):
@@ -94,38 +114,51 @@ def get_device_fingerprint(data):
 
 @app.route("/")
 def index():
-    if "user" in session: return redirect(url_for("dashboard"))
+    if "user" in session:
+        return redirect(url_for("dashboard"))
     return redirect(url_for("login"))
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
         data = request.get_json() if request.is_json else request.form
-        username, password, ip = (data.get("username") or "").strip(), (data.get("password") or "").strip(), request.remote_addr
+        username = (data.get("username") or "").strip()
+        password = (data.get("password") or "").strip()
+        ip = request.remote_addr
         db = get_db()
-        lockout_row = db.execute("SELECT COUNT(*) as cnt FROM login_attempts WHERE ip_address=? AND success=0 AND timestamp > datetime('now', ?)", (ip, f"-{Config.LOCKOUT_MINUTES} minutes")).fetchone()
-        if lockout_row["cnt"] >= Config.MAX_LOGIN_ATTEMPTS: return jsonify({"success": False, "error": "Too many attempts."}), 429
+        lockout_row = db.execute(
+            "SELECT COUNT(*) as cnt FROM login_attempts WHERE ip_address=? AND success=0 AND timestamp > datetime('now', ?)",
+            (ip, f"-{Config.LOCKOUT_MINUTES} minutes")
+        ).fetchone()
+        if lockout_row["cnt"] >= Config.MAX_LOGIN_ATTEMPTS:
+            return jsonify({"success": False, "error": "Too many attempts."}), 429
         user = db.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
         if user and bcrypt.checkpw(password.encode(), user["password_hash"].encode()):
             fp = get_device_fingerprint(data.get("fingerprint", {}))
             devices = db.execute("SELECT * FROM authorized_devices").fetchall()
             if not any(d["device_fingerprint"] == fp for d in devices):
                 if len(devices) >= Config.MAX_DEVICES:
-                    db.execute("INSERT INTO login_attempts (username,ip_address,success) VALUES (?,?,0)", (username, ip)); db.commit()
+                    db.execute("INSERT INTO login_attempts (username,ip_address,success) VALUES (?,?,0)", (username, ip))
+                    db.commit()
                     return jsonify({"success": False, "error": "Device limit reached."}), 403
                 label = f"📱/💻 Device ({get_pkt_now().strftime('%b %d, %H:%M')})"
                 db.execute("INSERT INTO authorized_devices (device_fingerprint, device_label) VALUES (?,?)", (fp, label))
             db.execute("INSERT INTO login_attempts (username,ip_address,success) VALUES (?,?,1)", (username, ip))
             db.execute("UPDATE authorized_devices SET last_seen=CURRENT_TIMESTAMP WHERE device_fingerprint=?", (fp,))
             db.commit()
-            session.permanent, session["user"], session["login_time"] = True, username, datetime.now().isoformat()
+            session.permanent = True
+            session["user"] = username
+            session["login_time"] = datetime.now().isoformat()
             return jsonify({"success": True, "redirect": url_for("dashboard")})
-        db.execute("INSERT INTO login_attempts (username,ip_address,success) VALUES (?,?,0)", (username, ip)); db.commit()
+        db.execute("INSERT INTO login_attempts (username,ip_address,success) VALUES (?,?,0)", (username, ip))
+        db.commit()
         return jsonify({"success": False, "error": "Invalid credentials."}), 401
     return render_template("login.html")
 
 @app.route("/logout")
-def logout(): session.clear(); return redirect(url_for("login"))
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
 
 @app.route("/dashboard")
 @login_required
@@ -140,14 +173,50 @@ def dashboard():
     absent_students, absent_teachers = [], []
     if not is_sunday and not holiday:
         for s in db.execute("SELECT id, full_name, gr_number, class_name, father_name, phone FROM students WHERE is_active=1").fetchall():
-            consec = sum(1 for offset in range(0, 5) if (pkt_now.date() - timedelta(days=offset)).weekday() != 6 and not db.execute("SELECT id FROM holidays WHERE date=?", ((pkt_now.date() - timedelta(days=offset)).isoformat(),)).fetchone() and not db.execute("SELECT id FROM student_attendance WHERE student_id=? AND date=?", (s["id"], (pkt_now.date() - timedelta(days=offset)).isoformat())).fetchone())
-            if consec >= 2: absent_students.append({"full_name": s["full_name"], "gr_number": s["gr_number"], "class_name": s["class_name"], "phone": s["phone"], "consecutive_absent": consec})
+            consec = sum(
+                1 for offset in range(0, 5)
+                if (pkt_now.date() - timedelta(days=offset)).weekday() != 6
+                and not db.execute("SELECT id FROM holidays WHERE date=?", ((pkt_now.date() - timedelta(days=offset)).isoformat(),)).fetchone()
+                and not db.execute("SELECT id FROM student_attendance WHERE student_id=? AND date=?", (s["id"], (pkt_now.date() - timedelta(days=offset)).isoformat())).fetchone()
+            )
+            if consec >= 2:
+                absent_students.append({
+                    "full_name": s["full_name"], "gr_number": s["gr_number"],
+                    "class_name": s["class_name"], "phone": s["phone"],
+                    "consecutive_absent": consec
+                })
         absent_students.sort(key=lambda x: x["consecutive_absent"], reverse=True)
-        absent_teachers = db.execute("SELECT t.id, t.full_name, t.employee_id, t.phone, t.designation FROM teachers t LEFT JOIN teacher_attendance ta ON ta.teacher_id = t.id AND ta.date = ? WHERE t.is_active = 1 AND ta.id IS NULL", (today,)).fetchall()
-    recent_scans = db.execute("SELECT 'Student' as type, s.full_name, s.gr_number as id_num, s.class_name, sa.scan_time, sa.status FROM student_attendance sa JOIN students s ON s.id = sa.student_id WHERE sa.date = ? UNION ALL SELECT 'Teacher', t.full_name, t.employee_id, t.designation, ta.check_in, ta.status FROM teacher_attendance ta JOIN teachers t ON t.id = ta.teacher_id WHERE ta.date = ? ORDER BY scan_time DESC LIMIT 15", (today, today)).fetchall()
-    class_stats = db.execute("SELECT s.class_name, COUNT(DISTINCT s.id) as total, COUNT(DISTINCT sa.student_id) as present FROM students s LEFT JOIN student_attendance sa ON sa.student_id = s.id AND sa.date = ? WHERE s.is_active = 1 GROUP BY s.class_name ORDER BY s.class_name", (today,)).fetchall()
-    week_trend = [{"date": (pkt_now.date() - timedelta(days=i)).isoformat(), "count": db.execute("SELECT COUNT(*) as c FROM student_attendance WHERE date=?", ((pkt_now.date() - timedelta(days=i)).isoformat(),)).fetchone()["c"]} for i in range(6, -1, -1)]
-    return render_template("dashboard.html", total_students=total_students, total_teachers=total_teachers, student_scans=student_scans, teacher_scans=teacher_scans, present_now=student_scans+teacher_scans, is_sunday=is_sunday, holiday=holiday, absent_students=absent_students, absent_teachers=absent_teachers, recent_scans=recent_scans, class_stats=class_stats, week_trend=week_trend, leaderboard_students=db.execute("SELECT s.full_name, s.class_name, COUNT(*) as days FROM student_attendance sa JOIN students s ON s.id = sa.student_id WHERE sa.date >= date('now','start of month') GROUP BY sa.student_id ORDER BY days DESC LIMIT 3").fetchall(), leaderboard_teachers=db.execute("SELECT t.full_name, t.designation, COUNT(*) as days FROM teacher_attendance ta JOIN teachers t ON t.id = ta.teacher_id WHERE ta.date >= date('now','start of month') GROUP BY ta.teacher_id ORDER BY days DESC LIMIT 3").fetchall(), user=session.get("user", ""), today=today)
+        absent_teachers = db.execute(
+            "SELECT t.id, t.full_name, t.employee_id, t.phone, t.designation FROM teachers t LEFT JOIN teacher_attendance ta ON ta.teacher_id = t.id AND ta.date = ? WHERE t.is_active = 1 AND ta.id IS NULL",
+            (today,)
+        ).fetchall()
+    recent_scans = db.execute(
+        "SELECT 'Student' as type, s.full_name, s.gr_number as id_num, s.class_name, sa.scan_time, sa.status FROM student_attendance sa JOIN students s ON s.id = sa.student_id WHERE sa.date = ? UNION ALL SELECT 'Teacher', t.full_name, t.employee_id, t.designation, ta.check_in, ta.status FROM teacher_attendance ta JOIN teachers t ON t.id = ta.teacher_id WHERE ta.date = ? ORDER BY scan_time DESC LIMIT 15",
+        (today, today)
+    ).fetchall()
+    class_stats = db.execute(
+        "SELECT s.class_name, COUNT(DISTINCT s.id) as total, COUNT(DISTINCT sa.student_id) as present FROM students s LEFT JOIN student_attendance sa ON sa.student_id = s.id AND sa.date = ? WHERE s.is_active = 1 GROUP BY s.class_name ORDER BY s.class_name",
+        (today,)
+    ).fetchall()
+    week_trend = [
+        {
+            "date": (pkt_now.date() - timedelta(days=i)).isoformat(),
+            "count": db.execute("SELECT COUNT(*) as c FROM student_attendance WHERE date=?", ((pkt_now.date() - timedelta(days=i)).isoformat(),)).fetchone()["c"]
+        }
+        for i in range(6, -1, -1)
+    ]
+    return render_template(
+        "dashboard.html",
+        total_students=total_students, total_teachers=total_teachers,
+        student_scans=student_scans, teacher_scans=teacher_scans,
+        present_now=student_scans+teacher_scans, is_sunday=is_sunday,
+        holiday=holiday, absent_students=absent_students,
+        absent_teachers=absent_teachers, recent_scans=recent_scans,
+        class_stats=class_stats, week_trend=week_trend,
+        leaderboard_students=db.execute("SELECT s.full_name, s.class_name, COUNT(*) as days FROM student_attendance sa JOIN students s ON s.id = sa.student_id WHERE sa.date >= date('now','start of month') GROUP BY sa.student_id ORDER BY days DESC LIMIT 3").fetchall(),
+        leaderboard_teachers=db.execute("SELECT t.full_name, t.designation, COUNT(*) as days FROM teacher_attendance ta JOIN teachers t ON t.id = ta.teacher_id WHERE ta.date >= date('now','start of month') GROUP BY ta.teacher_id ORDER BY days DESC LIMIT 3").fetchall(),
+        user=session.get("user", ""), today=today
+    )
 
 @app.route("/api/live-stats")
 @login_required
@@ -162,7 +231,11 @@ def live_stats():
 def analytics_filter():
     period, db = request.args.get("period", "day").lower(), get_db()
     date_clause = "date = DATE('now')" if period == "day" else "date >= DATE('now', '-7 days')" if period == "week" else "date >= DATE('now', 'start of month')" if period == "month" else "date >= DATE('now', 'start of year')" if period == "year" else "date = DATE('now')"
-    return jsonify({"success": True, "period": period, "student_scans": db.execute(f"SELECT COUNT(*) as c FROM student_attendance WHERE {date_clause}").fetchone()["c"], "teacher_scans": db.execute(f"SELECT COUNT(*) as c FROM teacher_attendance WHERE {date_clause}").fetchone()["c"]})
+    return jsonify({
+        "success": True, "period": period,
+        "student_scans": db.execute(f"SELECT COUNT(*) as c FROM student_attendance WHERE {date_clause}").fetchone()["c"],
+        "teacher_scans": db.execute(f"SELECT COUNT(*) as c FROM teacher_attendance WHERE {date_clause}").fetchone()["c"]
+    })
 
 @app.route("/api/save-absence-reason", methods=["POST"])
 @login_required
@@ -171,22 +244,33 @@ def save_absence_reason():
     tid, tname, reason, today, day_name = data.get("teacher_id"), data.get("teacher_name"), data.get("reason"), pkt_now.date().isoformat(), pkt_now.strftime("%A")
     db = get_db()
     if not db.execute("SELECT id FROM teacher_absences WHERE teacher_id=? AND date=?", (tid, today)).fetchone():
-        db.execute("INSERT INTO teacher_absences (teacher_id, teacher_name, date, day_name, reason) VALUES (?,?,?,?,?)", (tid, tname, today, day_name, reason)); db.commit()
+        db.execute("INSERT INTO teacher_absences (teacher_id, teacher_name, date, day_name, reason) VALUES (?,?,?,?,?)", (tid, tname, today, day_name, reason))
+        db.commit()
     return jsonify({"success": True})
 
 @app.route("/absences")
 @login_required
-def absences_page(): return render_template("absences.html", records=get_db().execute("SELECT * FROM teacher_absences ORDER BY timestamp DESC").fetchall())
+def absences_page():
+    return render_template("absences.html", records=get_db().execute("SELECT * FROM teacher_absences ORDER BY timestamp DESC").fetchall())
 
 @app.route("/api/download-absences")
 @login_required
 def download_absences():
     records = get_db().execute("SELECT teacher_name, date, day_name, reason, timestamp FROM teacher_absences ORDER BY timestamp DESC").fetchall()
-    wb = Workbook(); ws = wb.active; ws.title = "Absence Records"
-    for col, h in enumerate(["Teacher Name", "Date", "Day", "Reason", "Submitted At"], 1): ws.cell(row=1, column=col, value=h).font = Font(bold=True)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Absence Records"
+    for col, h in enumerate(["Teacher Name", "Date", "Day", "Reason", "Submitted At"], 1):
+        ws.cell(row=1, column=col, value=h).font = Font(bold=True)
     for i, r in enumerate(records, 2):
-        ws.cell(row=i, column=1, value=r["teacher_name"]); ws.cell(row=i, column=2, value=r["date"]); ws.cell(row=i, column=3, value=r["day_name"]); ws.cell(row=i, column=4, value=r["reason"]); ws.cell(row=i, column=5, value=r["timestamp"])
-    output = io.BytesIO(); wb.save(output); output.seek(0)
+        ws.cell(row=i, column=1, value=r["teacher_name"])
+        ws.cell(row=i, column=2, value=r["date"])
+        ws.cell(row=i, column=3, value=r["day_name"])
+        ws.cell(row=i, column=4, value=r["reason"])
+        ws.cell(row=i, column=5, value=r["timestamp"])
+    output = io.BytesIO()
+    wb.save(output)
+    output.seek(0)
     return send_file(output, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", as_attachment=True, download_name="Absent_Teachers_Record.xlsx")
 
 @app.route("/register-student", methods=["GET", "POST"])
@@ -195,19 +279,27 @@ def register_student():
     if request.method == "POST":
         data, db = request.get_json() or {}, get_db()
         for k in ["full_name", "father_name", "class_name", "section", "gr_number"]:
-            if not (data.get(k) or "").strip(): return jsonify({"success": False, "error": f"Missing field: {k}"}), 400
+            if not (data.get(k) or "").strip():
+                return jsonify({"success": False, "error": f"Missing field: {k}"}), 400
         phone, images = (data.get("phone") or "").strip(), data.get("images", [])
-        if not images or len(images) < 3: return jsonify({"success": False, "error": "Capture all 3 angles."}), 400
+        if not images or len(images) < 3:
+            return jsonify({"success": False, "error": "Capture all 3 angles."}), 400
         emb, _ = enroll_face(images)
-        if emb is None: return jsonify({"success": False, "error": "No face detected in photos."}), 400
+        if emb is None:
+            return jsonify({"success": False, "error": "No face detected in photos."}), 400
         try:
             primary_img = images[0]
-            db.execute("INSERT INTO students (full_name, father_name, class_name, section, gr_number, phone, sibling_of, face_embedding, photo_b64) VALUES (?,?,?,?,?,?,?,?,?)", (data["full_name"].strip(), data["father_name"].strip(), data["class_name"], data["section"], data["gr_number"].strip(), phone, data.get("sibling_of"), emb, primary_img))
-            db.commit(); sid = db.execute("SELECT last_insert_rowid() as id").fetchone()["id"]
+            db.execute(
+                "INSERT INTO students (full_name, father_name, class_name, section, gr_number, phone, sibling_of, face_embedding, photo_b64) VALUES (?,?,?,?,?,?,?,?,?)",
+                (data["full_name"].strip(), data["father_name"].strip(), data["class_name"], data["section"], data["gr_number"].strip(), phone, data.get("sibling_of"), emb, primary_img)
+            )
+            db.commit()
+            sid = db.execute("SELECT last_insert_rowid() as id").fetchone()["id"]
             save_face_photo(primary_img, "students", sid)
             log_audit("REGISTER", "student", sid, f"Registered student GR#{data['gr_number']} - {data['full_name']}", session["user"], request.remote_addr)
             return jsonify({"success": True, "id": sid})
-        except sqlite3.IntegrityError: return jsonify({"success": False, "error": "GR Number already exists."}), 400
+        except sqlite3.IntegrityError:
+            return jsonify({"success": False, "error": "GR Number already exists."}), 400
     return render_template("register_student.html", classes=Config.CLASSES, sections=Config.SECTIONS)
 
 @app.route("/register-teacher", methods=["GET", "POST"])
@@ -216,19 +308,27 @@ def register_teacher():
     if request.method == "POST":
         data, db = request.get_json() or {}, get_db()
         for k in ["full_name", "father_name", "employee_id", "phone"]:
-            if not (data.get(k) or "").strip(): return jsonify({"success": False, "error": f"Missing field: {k}"}), 400
+            if not (data.get(k) or "").strip():
+                return jsonify({"success": False, "error": f"Missing field: {k}"}), 400
         images = data.get("images", [])
-        if not images or len(images) < 3: return jsonify({"success": False, "error": "Capture 3 angles."}), 400
+        if not images or len(images) < 3:
+            return jsonify({"success": False, "error": "Capture 3 angles."}), 400
         emb, _ = enroll_face(images)
-        if emb is None: return jsonify({"success": False, "error": "No face detected."}), 400
+        if emb is None:
+            return jsonify({"success": False, "error": "No face detected."}), 400
         try:
             primary_img = images[0]
-            db.execute("INSERT INTO teachers (full_name, father_name, employee_id, subject, designation, department, joining_date, phone, email, face_embedding, photo_b64) VALUES (?,?,?,?,?,?,?,?,?,?,?)", (data["full_name"].strip(), data["father_name"].strip(), data["employee_id"].strip(), data.get("subject", ""), data.get("designation", ""), data.get("department", ""), data.get("joining_date", ""), data.get("phone", "").strip(), data.get("email", ""), emb, primary_img))
-            db.commit(); tid = db.execute("SELECT last_insert_rowid() as id").fetchone()["id"]
+            db.execute(
+                "INSERT INTO teachers (full_name, father_name, employee_id, subject, designation, department, joining_date, phone, email, face_embedding, photo_b64) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (data["full_name"].strip(), data["father_name"].strip(), data["employee_id"].strip(), data.get("subject", ""), data.get("designation", ""), data.get("department", ""), data.get("joining_date", ""), data.get("phone", "").strip(), data.get("email", ""), emb, primary_img)
+            )
+            db.commit()
+            tid = db.execute("SELECT last_insert_rowid() as id").fetchone()["id"]
             save_face_photo(primary_img, "teachers", tid)
             log_audit("REGISTER", "teacher", tid, f"Registered teacher EMP#{data['employee_id']} - {data['full_name']}", session["user"], request.remote_addr)
             return jsonify({"success": True, "id": tid})
-        except sqlite3.IntegrityError: return jsonify({"success": False, "error": "Employee ID already exists."}), 400
+        except sqlite3.IntegrityError:
+            return jsonify({"success": False, "error": "Employee ID already exists."}), 400
     return render_template("register_teacher.html")
 
 @app.route("/students")
@@ -242,42 +342,62 @@ def students_page():
 @login_required
 def student_photo(sid):
     db, file_path = get_db(), os.path.join(BASE_DIR, "static", "uploads", "students", f"{sid}.jpg")
-    if os.path.exists(file_path): return send_file(file_path, mimetype="image/jpeg")
+    if os.path.exists(file_path):
+        return send_file(file_path, mimetype="image/jpeg")
     try:
         row = db.execute("SELECT photo_b64 FROM students WHERE id=?", (sid,)).fetchone()
-        if row and row["photo_b64"]: return send_file(io.BytesIO(base64.b64decode(row["photo_b64"].split(",")[1] if "," in row["photo_b64"] else row["photo_b64"])), mimetype="image/jpeg")
-    except Exception: pass
+        if row and row["photo_b64"]:
+            data_str = row["photo_b64"].split(",")[1] if "," in row["photo_b64"] else row["photo_b64"]
+            return send_file(io.BytesIO(base64.b64decode(data_str)), mimetype="image/jpeg")
+    except Exception:
+        pass
     fallback = os.path.join(BASE_DIR, "static", "images", "icon-192.png")
-    if os.path.exists(fallback): return send_file(fallback, mimetype="image/png")
+    if os.path.exists(fallback):
+        return send_file(fallback, mimetype="image/png")
     return jsonify({"error": "Not found"}), 404
 
 @app.route("/student/<int:sid>/view")
 @login_required
 def view_student(sid):
     student = get_db().execute("SELECT * FROM students WHERE id=? AND is_active=1", (sid,)).fetchone()
-    if not student: return redirect(url_for("students_page"))
+    if not student:
+        return redirect(url_for("students_page"))
     return render_template("view_student.html", student=student)
 
 @app.route("/student/<int:sid>/edit", methods=["GET", "POST"])
 @login_required
 def edit_student(sid):
     db, student = get_db(), get_db().execute("SELECT * FROM students WHERE id=? AND is_active=1", (sid,)).fetchone()
-    if not student: return redirect(url_for("students_page"))
+    if not student:
+        return redirect(url_for("students_page"))
     if request.method == "POST":
         data = request.get_json() if request.is_json else request.form
-        full_name, father_name, class_name, section, gr_number, phone = data.get("full_name", "").strip(), data.get("father_name", "").strip(), data.get("class_name", "").strip(), data.get("section", "").strip(), data.get("gr_number", "").strip(), data.get("phone", "").strip()
-        if not full_name or not father_name or not class_name or not gr_number: return jsonify({"success": False, "error": "Fields missing"}), 400
+        full_name = data.get("full_name", "").strip()
+        father_name = data.get("father_name", "").strip()
+        class_name = data.get("class_name", "").strip()
+        section = data.get("section", "").strip()
+        gr_number = data.get("gr_number", "").strip()
+        phone = data.get("phone", "").strip()
+        if not full_name or not father_name or not class_name or not gr_number:
+            return jsonify({"success": False, "error": "Fields missing"}), 400
         try:
-            db.execute("UPDATE students SET full_name=?, father_name=?, class_name=?, section=?, gr_number=?, phone=? WHERE id=?", (full_name, father_name, class_name, section, gr_number, phone, sid)); db.commit()
+            db.execute(
+                "UPDATE students SET full_name=?, father_name=?, class_name=?, section=?, gr_number=?, phone=? WHERE id=?",
+                (full_name, father_name, class_name, section, gr_number, phone, sid)
+            )
+            db.commit()
             return jsonify({"success": True})
-        except sqlite3.IntegrityError: return jsonify({"success": False, "error": "GR Number already exists."}), 400
+        except sqlite3.IntegrityError:
+            return jsonify({"success": False, "error": "GR Number already exists."}), 400
     return render_template("edit_student.html", student=student, classes=Config.CLASSES, sections=Config.SECTIONS)
 
 @app.route("/api/student/<int:sid>", methods=["DELETE"])
 @login_required
 def delete_student(sid):
     db, s = get_db(), get_db().execute("SELECT full_name, gr_number FROM students WHERE id=?", (sid,)).fetchone()
-    if s: db.execute("UPDATE students SET is_active=0 WHERE id=?", (sid,)); db.commit()
+    if s:
+        db.execute("UPDATE students SET is_active=0 WHERE id=?", (sid,))
+        db.commit()
     return jsonify({"success": True})
 
 @app.route("/teachers")
@@ -290,45 +410,64 @@ def teachers_page():
 @login_required
 def teacher_photo(tid):
     db, file_path = get_db(), os.path.join(BASE_DIR, "static", "uploads", "teachers", f"{tid}.jpg")
-    if os.path.exists(file_path): return send_file(file_path, mimetype="image/jpeg")
+    if os.path.exists(file_path):
+        return send_file(file_path, mimetype="image/jpeg")
     try:
         row = db.execute("SELECT photo_b64 FROM teachers WHERE id=?", (tid,)).fetchone()
-        if row and row["photo_b64"]: return send_file(io.BytesIO(base64.b64decode(row["photo_b64"].split(",")[1] if "," in row["photo_b64"] else row["photo_b64"])), mimetype="image/jpeg")
-    except Exception: pass
+        if row and row["photo_b64"]:
+            data_str = row["photo_b64"].split(",")[1] if "," in row["photo_b64"] else row["photo_b64"]
+            return send_file(io.BytesIO(base64.b64decode(data_str)), mimetype="image/jpeg")
+    except Exception:
+        pass
     fallback = os.path.join(BASE_DIR, "static", "images", "icon-192.png")
-    if os.path.exists(fallback): return send_file(fallback, mimetype="image/png")
+    if os.path.exists(fallback):
+        return send_file(fallback, mimetype="image/png")
     return jsonify({"error": "Not found"}), 404
 
 @app.route("/teacher/<int:tid>/view")
 @login_required
 def view_teacher(tid):
     teacher = get_db().execute("SELECT * FROM teachers WHERE id=? AND is_active=1", (tid,)).fetchone()
-    if not teacher: return redirect(url_for("teachers_page"))
+    if not teacher:
+        return redirect(url_for("teachers_page"))
     return render_template("view_teacher.html", teacher=teacher)
 
 @app.route("/teacher/<int:tid>/edit", methods=["GET", "POST"])
 @login_required
 def edit_teacher(tid):
     db, teacher = get_db(), get_db().execute("SELECT * FROM teachers WHERE id=? AND is_active=1", (tid,)).fetchone()
-    if not teacher: return redirect(url_for("teachers_page"))
+    if not teacher:
+        return redirect(url_for("teachers_page"))
     if request.method == "POST":
         data = request.get_json() if request.is_json else request.form
-        full_name, father_name, employee_id, designation, phone = data.get("full_name", "").strip(), data.get("father_name", "").strip(), data.get("employee_id", "").strip(), data.get("designation", "").strip(), data.get("phone", "").strip()
-        if not full_name or not employee_id: return jsonify({"success": False, "error": "Fields missing"}), 400
+        full_name = data.get("full_name", "").strip()
+        father_name = data.get("father_name", "").strip()
+        employee_id = data.get("employee_id", "").strip()
+        designation = data.get("designation", "").strip()
+        phone = data.get("phone", "").strip()
+        if not full_name or not employee_id:
+            return jsonify({"success": False, "error": "Fields missing"}), 400
         try:
-            db.execute("UPDATE teachers SET full_name=?, father_name=?, employee_id=?, designation=?, phone=? WHERE id=?", (full_name, father_name, employee_id, designation, phone, tid)); db.commit()
+            db.execute(
+                "UPDATE teachers SET full_name=?, father_name=?, employee_id=?, designation=?, phone=? WHERE id=?",
+                (full_name, father_name, employee_id, designation, phone, tid)
+            )
+            db.commit()
             return jsonify({"success": True})
-        except sqlite3.IntegrityError: return jsonify({"success": False, "error": "EMP ID already exists."}), 400
+        except sqlite3.IntegrityError:
+            return jsonify({"success": False, "error": "EMP ID already exists."}), 400
     return render_template("edit_teacher.html", teacher=teacher)
 
 @app.route("/api/teacher/<int:tid>", methods=["DELETE"])
 @login_required
 def delete_teacher(tid):
     db, t = get_db(), get_db().execute("SELECT full_name, employee_id FROM teachers WHERE id=?", (tid,)).fetchone()
-    if t: db.execute("UPDATE teachers SET is_active=0 WHERE id=?", (tid,)); db.commit()
+    if t:
+        db.execute("UPDATE teachers SET is_active=0 WHERE id=?", (tid,))
+        db.commit()
     return jsonify({"success": True})
 
-# ─────────── FAST SCANNERS (NO LIVENESS) ───────────
+# ─────────── FAST SCANNERS ───────────
 @app.route("/scanner-students")
 @login_required
 def scanner_students():
@@ -339,7 +478,8 @@ def scanner_students():
 def scan_student():
     data = request.get_json() or {}
     frame_b64 = data.get("frame", "")
-    if not frame_b64: return jsonify({"status": "unknown"})
+    if not frame_b64:
+        return jsonify({"status": "unknown"})
     db, pkt_now = get_db(), get_pkt_now()
     today, now = pkt_now.date().isoformat(), pkt_now.strftime("%H:%M:%S")
     
@@ -347,11 +487,11 @@ def scan_student():
         return jsonify({"status": "holiday", "message": "Today is a holiday."})
         
     known_list = [(r["id"], "student", r["face_embedding"]) for r in db.execute("SELECT id, face_embedding FROM students WHERE is_active=1 AND face_embedding IS NOT NULL").fetchall()]
-    if not known_list: return jsonify({"status": "unknown"})
+    if not known_list:
+        return jsonify({"status": "unknown"})
     
     sid, ftype, face_box = recognize_face(frame_b64, known_list)
     
-    # Face in camera, but NOT registered
     if face_box is not None and sid is None:
         return jsonify({"status": "unrecognized"})
         
@@ -361,14 +501,14 @@ def scan_student():
     student = db.execute("SELECT * FROM students WHERE id=?", (sid,)).fetchone()
     
     existing = db.execute("SELECT scan_time FROM student_attendance WHERE student_id=? AND date=?", (sid, today)).fetchone()
-    if existing: return jsonify({"status": "duplicate", "name": student["full_name"], "time": existing["scan_time"]})
+    if existing:
+        return jsonify({"status": "duplicate", "name": student["full_name"], "time": existing["scan_time"]})
     
     cutoff = get_setting("student_late_cutoff", Config.STUDENT_LATE_CUTOFF)
     status = "PRESENT" if now <= cutoff else "LATE"
     db.execute("INSERT INTO student_attendance (student_id, date, scan_time, status) VALUES (?,?,?,?)", (sid, today, now, status))
     db.commit()
     return jsonify({"status": "success", "name": student["full_name"], "class": student["class_name"], "time": now, "attendance_status": status})
-
 
 @app.route("/scanner-teachers")
 @login_required
@@ -380,7 +520,8 @@ def scanner_teachers():
 def scan_teacher():
     data = request.get_json() or {}
     frame_b64 = data.get("frame", "")
-    if not frame_b64: return jsonify({"status": "unknown"})
+    if not frame_b64:
+        return jsonify({"status": "unknown"})
     db, pkt_now = get_db(), get_pkt_now()
     today, now = pkt_now.date().isoformat(), pkt_now.strftime("%H:%M:%S")
     
@@ -388,7 +529,8 @@ def scan_teacher():
         return jsonify({"status": "holiday", "message": "Today is a holiday."})
         
     known_list = [(r["id"], "teacher", r["face_embedding"]) for r in db.execute("SELECT id, face_embedding FROM teachers WHERE is_active=1 AND face_embedding IS NOT NULL").fetchall()]
-    if not known_list: return jsonify({"status": "unknown"})
+    if not known_list:
+        return jsonify({"status": "unknown"})
     
     tid, ftype, face_box = recognize_face(frame_b64, known_list)
     
@@ -401,7 +543,7 @@ def scan_teacher():
     teacher = db.execute("SELECT * FROM teachers WHERE id=?", (tid,)).fetchone()
     existing = db.execute("SELECT * FROM teacher_attendance WHERE teacher_id=? AND date=?", (tid, today)).fetchone()
     if existing and existing["check_out"] is not None:
-        return jsonify({"status": "already_out", "name": teacher["full_name"], "message": f"Already checked out"})
+        return jsonify({"status": "already_out", "name": teacher["full_name"], "message": "Already checked out"})
         
     if existing is None:
         status = "PRESENT" if now <= get_setting("teacher_late_cutoff", Config.TEACHER_LATE_CUTOFF) else "LATE"
@@ -422,42 +564,71 @@ def scan_teacher():
 
 @app.route("/install")
 @login_required
-def install_page(): return render_template("install.html")
+def install_page():
+    return render_template("install.html")
+
 @app.route("/guide")
 @login_required
-def guide_page(): return render_template("guide.html")
+def guide_page():
+    return render_template("guide.html")
+
 @app.route("/attendance-history")
 @login_required
 def attendance_history():
     selected_date = request.args.get("date", get_pkt_now().date().isoformat())
-    return render_template("attendance_history.html", student_att=get_db().execute("SELECT s.full_name, s.gr_number, s.class_name, s.section, sa.scan_time, sa.status FROM student_attendance sa JOIN students s ON s.id = sa.student_id WHERE sa.date = ? ORDER BY s.class_name, sa.scan_time", (selected_date,)).fetchall(), teacher_att=get_db().execute("SELECT t.full_name, t.employee_id, t.designation, ta.check_in, ta.check_out, ta.duty_hours, ta.status FROM teacher_attendance ta JOIN teachers t ON t.id = ta.teacher_id WHERE ta.date = ? ORDER BY ta.check_in", (selected_date,)).fetchall(), selected_date=selected_date)
+    return render_template(
+        "attendance_history.html",
+        student_att=get_db().execute("SELECT s.full_name, s.gr_number, s.class_name, s.section, sa.scan_time, sa.status FROM student_attendance sa JOIN students s ON s.id = sa.student_id WHERE sa.date = ? ORDER BY s.class_name, sa.scan_time", (selected_date,)).fetchall(),
+        teacher_att=get_db().execute("SELECT t.full_name, t.employee_id, t.designation, ta.check_in, ta.check_out, ta.duty_hours, ta.status FROM teacher_attendance ta JOIN teachers t ON t.id = ta.teacher_id WHERE ta.date = ? ORDER BY ta.check_in", (selected_date,)).fetchall(),
+        selected_date=selected_date
+    )
 
 @app.route("/history")
 @login_required
 def history_page():
     filter_type = request.args.get("type", "REGISTER").upper()
-    if filter_type not in ("REGISTER", "DELETE"): filter_type = "REGISTER"
-    logs = [{"date_only": datetime.fromisoformat(r["timestamp"]).strftime("%Y-%m-%d") if "T" in r["timestamp"] else datetime.strptime(r["timestamp"], "%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%d"), "day_name": datetime.fromisoformat(r["timestamp"]).strftime("%A") if "T" in r["timestamp"] else datetime.strptime(r["timestamp"], "%Y-%m-%d %H:%M:%S").strftime("%A"), "time_only": datetime.fromisoformat(r["timestamp"]).strftime("%H:%M:%S") if "T" in r["timestamp"] else datetime.strptime(r["timestamp"], "%Y-%m-%d %H:%M:%S").strftime("%H:%M:%S"), "target_type": r["target_type"] or "-", "details": r["details"], "admin_user": r["admin_user"]} for r in get_db().execute("SELECT * FROM audit_log WHERE action=? ORDER BY timestamp DESC LIMIT 500", (filter_type,)).fetchall()]
+    if filter_type not in ("REGISTER", "DELETE"):
+        filter_type = "REGISTER"
+    logs = [
+        {
+            "date_only": datetime.fromisoformat(r["timestamp"]).strftime("%Y-%m-%d") if "T" in r["timestamp"] else datetime.strptime(r["timestamp"], "%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%d"),
+            "day_name": datetime.fromisoformat(r["timestamp"]).strftime("%A") if "T" in r["timestamp"] else datetime.strptime(r["timestamp"], "%Y-%m-%d %H:%M:%S").strftime("%A"),
+            "time_only": datetime.fromisoformat(r["timestamp"]).strftime("%H:%M:%S") if "T" in r["timestamp"] else datetime.strptime(r["timestamp"], "%Y-%m-%d %H:%M:%S").strftime("%H:%M:%S"),
+            "target_type": r["target_type"] or "-", "details": r["details"], "admin_user": r["admin_user"]
+        }
+        for r in get_db().execute("SELECT * FROM audit_log WHERE action=? ORDER BY timestamp DESC LIMIT 500", (filter_type,)).fetchall()
+    ]
     return render_template("history.html", logs=logs, filter_type=filter_type)
 
 @app.route("/reports")
 @login_required
-def reports_page(): return render_template("reports.html")
+def reports_page():
+    return render_template("reports.html")
 
 @app.route("/api/report-daily-excel")
 @login_required
 def report_daily_excel():
-    today = get_pkt_now().date().isoformat(); wb = Workbook(); ws1 = wb.active; ws1.title = "Student Attendance"
-    for col, h in enumerate(["GR#", "Name", "Father", "Class", "Section", "Time", "Status"], 1): ws1.cell(row=1, column=col, value=h)
+    today = get_pkt_now().date().isoformat()
+    wb = Workbook()
+    ws1 = wb.active
+    ws1.title = "Student Attendance"
+    for col, h in enumerate(["GR#", "Name", "Father", "Class", "Section", "Time", "Status"], 1):
+        ws1.cell(row=1, column=col, value=h)
     for i, r in enumerate(get_db().execute("SELECT s.gr_number, s.full_name, s.father_name, s.class_name, s.section, sa.scan_time, sa.status FROM student_attendance sa JOIN students s ON s.id = sa.student_id WHERE sa.date = ?", (today,)).fetchall(), 2):
-        for j, val in enumerate([r["gr_number"], r["full_name"], r["father_name"], r["class_name"], r["section"], r["scan_time"], r["status"]], 1): ws1.cell(row=i, column=j, value=val)
-    output = io.BytesIO(); wb.save(output); output.seek(0)
+        for j, val in enumerate([r["gr_number"], r["full_name"], r["father_name"], r["class_name"], r["section"], r["scan_time"], r["status"]], 1):
+            ws1.cell(row=i, column=j, value=val)
+    output = io.BytesIO()
+    wb.save(output)
+    output.seek(0)
     return send_file(output, mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", as_attachment=True, download_name=f"BSS_{today}.xlsx")
 
 @app.route("/api/report-monthly-pdf")
 @login_required
 def report_monthly_pdf():
-    output = io.BytesIO(); doc = SimpleDocTemplate(output, pagesize=A4); doc.build([Paragraph("M.ALI Schools - Monthly Report", getSampleStyleSheet()["Title"]), Spacer(1, 20)]); output.seek(0)
+    output = io.BytesIO()
+    doc = SimpleDocTemplate(output, pagesize=A4)
+    doc.build([Paragraph("M.ALI Schools - Monthly Report", getSampleStyleSheet()["Title"]), Spacer(1, 20)])
+    output.seek(0)
     return send_file(output, mimetype="application/pdf", as_attachment=True, download_name="BSS_Monthly.pdf")
 
 @app.route("/api/admin/clear-data", methods=["POST"])
@@ -465,16 +636,28 @@ def report_monthly_pdf():
 def clear_admin_data():
     data = request.get_json() or {}
     target = data.get("target")
-    if data.get("password", "") != CLEAR_DATA_PASSWORD: return jsonify({"success": False, "message": "Incorrect Admin Password!"}), 401
+    if data.get("password", "") != CLEAR_DATA_PASSWORD:
+        return jsonify({"success": False, "message": "Incorrect Admin Password!"}), 401
     db, today = get_db(), get_pkt_now().date().isoformat()
     try:
-        if target == "dashboard": db.execute("DELETE FROM student_attendance WHERE date=?", (today,)); db.execute("DELETE FROM teacher_attendance WHERE date=?", (today,)); message = "Dashboard daily scans cleared!"
-        elif target == "history": db.execute("DELETE FROM audit_log WHERE action IN ('REGISTER', 'DELETE')"); message = "History cleared!"
-        elif target == "settings": db.execute("DELETE FROM audit_log"); message = "Settings Audit Logs cleared!"
-        else: return jsonify({"success": False, "message": "Invalid target."}), 400
-        db.commit(); log_audit("CLEAR_DATA", "system", None, f"Admin cleared data for: {target}", session.get("user", "admin"), request.remote_addr)
+        if target == "dashboard":
+            db.execute("DELETE FROM student_attendance WHERE date=?", (today,))
+            db.execute("DELETE FROM teacher_attendance WHERE date=?", (today,))
+            message = "Dashboard daily scans cleared!"
+        elif target == "history":
+            db.execute("DELETE FROM audit_log WHERE action IN ('REGISTER', 'DELETE')")
+            message = "History cleared!"
+        elif target == "settings":
+            db.execute("DELETE FROM audit_log")
+            message = "Settings Audit Logs cleared!"
+        else:
+            return jsonify({"success": False, "message": "Invalid target."}), 400
+        db.commit()
+        log_audit("CLEAR_DATA", "system", None, f"Admin cleared data for: {target}", session.get("user", "admin"), request.remote_addr)
         return jsonify({"success": True, "message": message})
-    except Exception as e: db.execute("ROLLBACK"); return jsonify({"success": False, "message": f"Database error: {str(e)}"}), 500
+    except Exception as e:
+        db.execute("ROLLBACK")
+        return jsonify({"success": False, "message": f"Database error: {str(e)}"}), 500
 
 @app.route("/settings", methods=["GET", "POST"])
 @login_required
@@ -490,19 +673,37 @@ def settings_page():
                 db.commit()
                 return jsonify({"success": True})
             return jsonify({"success": False, "error": "Old password incorrect."}), 400
-        if action == "update_setting": db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)", (data.get("key"), data.get("value"))); db.commit(); return jsonify({"success": True})
-        if action == "add_holiday": db.execute("INSERT INTO holidays (date, reason, created_by) VALUES (?,?,?)", (data.get("date"), data.get("reason"), session["user"])); db.commit(); return jsonify({"success": True})
-        if action == "delete_holiday": db.execute("DELETE FROM holidays WHERE id=?", (data.get("id"),)); db.commit(); return jsonify({"success": True})
-        if action == "remove_device": db.execute("DELETE FROM authorized_devices WHERE id=?", (data.get("id"),)); db.commit(); return jsonify({"success": True})
-
-    return render_template("settings.html", settings={r["key"]: r["value"] for r in db.execute("SELECT * FROM settings").fetchall()}, devices=db.execute("SELECT * FROM authorized_devices ORDER BY authorized_at DESC").fetchall(), holidays=db.execute("SELECT * FROM holidays ORDER BY date DESC").fetchall(), audit=db.execute("SELECT * FROM audit_log ORDER BY timestamp DESC LIMIT 20").fetchall())
+        if action == "update_setting":
+            db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)", (data.get("key"), data.get("value")))
+            db.commit()
+            return jsonify({"success": True})
+        if action == "add_holiday":
+            db.execute("INSERT INTO holidays (date, reason, created_by) VALUES (?,?,?)", (data.get("date"), data.get("reason"), session["user"]))
+            db.commit()
+            return jsonify({"success": True})
+        if action == "delete_holiday":
+            db.execute("DELETE FROM holidays WHERE id=?", (data.get("id"),))
+            db.commit()
+            return jsonify({"success": True})
+        if action == "remove_device":
+            db.execute("DELETE FROM authorized_devices WHERE id=?", (data.get("id"),))
+            db.commit()
+            return jsonify({"success": True})
+    return render_template(
+        "settings.html",
+        settings={r["key"]: r["value"] for r in db.execute("SELECT * FROM settings").fetchall()},
+        devices=db.execute("SELECT * FROM authorized_devices ORDER BY authorized_at DESC").fetchall(),
+        holidays=db.execute("SELECT * FROM holidays ORDER BY date DESC").fetchall(),
+        audit=db.execute("SELECT * FROM audit_log ORDER BY timestamp DESC LIMIT 20").fetchall()
+    )
 
 @app.route("/api/upload-logo", methods=["POST"])
 @login_required
 def upload_logo():
     try:
         f = request.files.get("logo")
-        if not f: return jsonify({"success": False, "error": "No file uploaded."}), 400
+        if not f:
+            return jsonify({"success": False, "error": "No file uploaded."}), 400
         img = Image.open(f.stream).convert("RGBA")
         out_dir = os.path.join(BASE_DIR, "static", "images")
         os.makedirs(out_dir, exist_ok=True)
@@ -510,12 +711,24 @@ def upload_logo():
         img.resize((512, 512), Image.LANCZOS).save(os.path.join(out_dir, "icon-512.png"), "PNG")
         log_audit("UPLOAD_LOGO", "system", None, "Custom logo uploaded", session["user"], request.remote_addr)
         return jsonify({"success": True})
-    except Exception as e: return jsonify({"success": False, "error": str(e)}), 500
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
 
 @app.route("/manifest.json")
-def manifest(): return send_file(os.path.join(BASE_DIR, "static", "manifest.json"), mimetype="application/json")
+def manifest():
+    manifest_path = os.path.join(BASE_DIR, "static", "manifest.json")
+    if os.path.exists(manifest_path):
+        return send_file(manifest_path, mimetype="application/json")
+    default_manifest = '{"name":"BSS System","short_name":"BSS","start_url":"/","display":"standalone","background_color":"#0b0f19","theme_color":"#0ea5e9"}'
+    return Response(default_manifest, mimetype="application/json")
+
 @app.route("/sw.js")
-def service_worker(): return send_file(os.path.join(BASE_DIR, "static", "sw.js"), mimetype="application/javascript")
+def service_worker():
+    sw_path = os.path.join(BASE_DIR, "static", "sw.js")
+    if os.path.exists(sw_path):
+        return send_file(sw_path, mimetype="application/javascript")
+    default_sw = "self.addEventListener('install', (e) => self.skipWaiting()); self.addEventListener('activate', (e) => self.clients.claim());"
+    return Response(default_sw, mimetype="application/javascript")
 
 if __name__ == "__main__":
     init_db()
