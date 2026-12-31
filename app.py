@@ -95,16 +95,14 @@ def save_face_photo(b64_str, folder, record_id):
     except Exception as e:
         print(f"Error saving face photo: {e}")
 
+# ==================== DIRECT AUTHENTICATION (NO LOCKOUT / NO PASSWORDS) ====================
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
         if "user" not in session:
-            return redirect(url_for("login"))
-        if "login_time" in session:
-            elapsed = datetime.now() - datetime.fromisoformat(session["login_time"])
-            if elapsed > timedelta(hours=Config.SESSION_TIMEOUT_HOURS):
-                session.clear()
-                return redirect(url_for("login"))
+            session.permanent = True
+            session["user"] = "Muhammad Ali"
+            session["login_time"] = datetime.now().isoformat()
         return f(*args, **kwargs)
     return decorated
 
@@ -114,52 +112,24 @@ def get_device_fingerprint(data):
 
 @app.route("/")
 def index():
-    if "user" in session:
-        return redirect(url_for("dashboard"))
-    return redirect(url_for("login"))
+    # Plays the lamp, light cone, and robot mascot animation
+    return render_template("login.html")
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
+    session.permanent = True
+    session["user"] = "Muhammad Ali"
+    session["login_time"] = datetime.now().isoformat()
     if request.method == "POST":
-        data = request.get_json() if request.is_json else request.form
-        username = (data.get("username") or "").strip()
-        password = (data.get("password") or "").strip()
-        ip = request.remote_addr
-        db = get_db()
-        lockout_row = db.execute(
-            "SELECT COUNT(*) as cnt FROM login_attempts WHERE ip_address=? AND success=0 AND timestamp > datetime('now', ?)",
-            (ip, f"-{Config.LOCKOUT_MINUTES} minutes")
-        ).fetchone()
-        if lockout_row["cnt"] >= Config.MAX_LOGIN_ATTEMPTS:
-            return jsonify({"success": False, "error": "Too many attempts."}), 429
-        user = db.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
-        if user and bcrypt.checkpw(password.encode(), user["password_hash"].encode()):
-            fp = get_device_fingerprint(data.get("fingerprint", {}))
-            devices = db.execute("SELECT * FROM authorized_devices").fetchall()
-            if not any(d["device_fingerprint"] == fp for d in devices):
-                if len(devices) >= Config.MAX_DEVICES:
-                    db.execute("INSERT INTO login_attempts (username,ip_address,success) VALUES (?,?,0)", (username, ip))
-                    db.commit()
-                    return jsonify({"success": False, "error": "Device limit reached."}), 403
-                label = f"📱/💻 Device ({get_pkt_now().strftime('%b %d, %H:%M')})"
-                db.execute("INSERT INTO authorized_devices (device_fingerprint, device_label) VALUES (?,?)", (fp, label))
-            db.execute("INSERT INTO login_attempts (username,ip_address,success) VALUES (?,?,1)", (username, ip))
-            db.execute("UPDATE authorized_devices SET last_seen=CURRENT_TIMESTAMP WHERE device_fingerprint=?", (fp,))
-            db.commit()
-            session.permanent = True
-            session["user"] = username
-            session["login_time"] = datetime.now().isoformat()
-            return jsonify({"success": True, "redirect": url_for("dashboard")})
-        db.execute("INSERT INTO login_attempts (username,ip_address,success) VALUES (?,?,0)", (username, ip))
-        db.commit()
-        return jsonify({"success": False, "error": "Invalid credentials."}), 401
+        return jsonify({"success": True, "redirect": url_for("dashboard")})
     return render_template("login.html")
 
 @app.route("/logout")
 def logout():
     session.clear()
-    return redirect(url_for("login"))
+    return redirect(url_for("index"))
 
+# ==================== DASHBOARD & CORE ROUTES ====================
 @app.route("/dashboard")
 @login_required
 def dashboard():
@@ -215,7 +185,7 @@ def dashboard():
         class_stats=class_stats, week_trend=week_trend,
         leaderboard_students=db.execute("SELECT s.full_name, s.class_name, COUNT(*) as days FROM student_attendance sa JOIN students s ON s.id = sa.student_id WHERE sa.date >= date('now','start of month') GROUP BY sa.student_id ORDER BY days DESC LIMIT 3").fetchall(),
         leaderboard_teachers=db.execute("SELECT t.full_name, t.designation, COUNT(*) as days FROM teacher_attendance ta JOIN teachers t ON t.id = ta.teacher_id WHERE ta.date >= date('now','start of month') GROUP BY ta.teacher_id ORDER BY days DESC LIMIT 3").fetchall(),
-        user=session.get("user", ""), today=today
+        user=session.get("user", "Muhammad Ali"), today=today
     )
 
 @app.route("/api/live-stats")
@@ -296,7 +266,7 @@ def register_student():
             db.commit()
             sid = db.execute("SELECT last_insert_rowid() as id").fetchone()["id"]
             save_face_photo(primary_img, "students", sid)
-            log_audit("REGISTER", "student", sid, f"Registered student GR#{data['gr_number']} - {data['full_name']}", session["user"], request.remote_addr)
+            log_audit("REGISTER", "student", sid, f"Registered student GR#{data['gr_number']} - {data['full_name']}", session.get("user", "Muhammad Ali"), request.remote_addr)
             return jsonify({"success": True, "id": sid})
         except sqlite3.IntegrityError:
             return jsonify({"success": False, "error": "GR Number already exists."}), 400
@@ -325,7 +295,7 @@ def register_teacher():
             db.commit()
             tid = db.execute("SELECT last_insert_rowid() as id").fetchone()["id"]
             save_face_photo(primary_img, "teachers", tid)
-            log_audit("REGISTER", "teacher", tid, f"Registered teacher EMP#{data['employee_id']} - {data['full_name']}", session["user"], request.remote_addr)
+            log_audit("REGISTER", "teacher", tid, f"Registered teacher EMP#{data['employee_id']} - {data['full_name']}", session.get("user", "Muhammad Ali"), request.remote_addr)
             return jsonify({"success": True, "id": tid})
         except sqlite3.IntegrityError:
             return jsonify({"success": False, "error": "Employee ID already exists."}), 400
@@ -653,7 +623,7 @@ def clear_admin_data():
         else:
             return jsonify({"success": False, "message": "Invalid target."}), 400
         db.commit()
-        log_audit("CLEAR_DATA", "system", None, f"Admin cleared data for: {target}", session.get("user", "admin"), request.remote_addr)
+        log_audit("CLEAR_DATA", "system", None, f"Admin cleared data for: {target}", session.get("user", "Muhammad Ali"), request.remote_addr)
         return jsonify({"success": True, "message": message})
     except Exception as e:
         db.execute("ROLLBACK")
@@ -667,7 +637,7 @@ def settings_page():
         data = request.get_json() or {}
         action = data.get("action", "")
         if action == "change_password":
-            user = db.execute("SELECT * FROM users WHERE username=?", (session["user"],)).fetchone()
+            user = db.execute("SELECT * FROM users WHERE username=?", (session.get("user", "Muhammad Ali"),)).fetchone()
             if user and bcrypt.checkpw(data.get("old_password", "").encode(), user["password_hash"].encode()):
                 db.execute("UPDATE users SET password_hash=? WHERE id=?", (bcrypt.hashpw(data.get("new_password", "").encode(), bcrypt.gensalt()).decode(), user["id"]))
                 db.commit()
@@ -678,7 +648,7 @@ def settings_page():
             db.commit()
             return jsonify({"success": True})
         if action == "add_holiday":
-            db.execute("INSERT INTO holidays (date, reason, created_by) VALUES (?,?,?)", (data.get("date"), data.get("reason"), session["user"]))
+            db.execute("INSERT INTO holidays (date, reason, created_by) VALUES (?,?,?)", (data.get("date"), data.get("reason"), session.get("user", "Muhammad Ali")))
             db.commit()
             return jsonify({"success": True})
         if action == "delete_holiday":
@@ -709,7 +679,7 @@ def upload_logo():
         os.makedirs(out_dir, exist_ok=True)
         img.resize((192, 192), Image.LANCZOS).save(os.path.join(out_dir, "icon-192.png"), "PNG")
         img.resize((512, 512), Image.LANCZOS).save(os.path.join(out_dir, "icon-512.png"), "PNG")
-        log_audit("UPLOAD_LOGO", "system", None, "Custom logo uploaded", session["user"], request.remote_addr)
+        log_audit("UPLOAD_LOGO", "system", None, "Custom logo uploaded", session.get("user", "Muhammad Ali"), request.remote_addr)
         return jsonify({"success": True})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
